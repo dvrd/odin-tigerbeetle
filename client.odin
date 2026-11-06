@@ -1,0 +1,395 @@
+package tigerbeetle
+
+import "base:runtime"
+import "core:dynlib"
+import "core:strings"
+import "core:sync"
+import "core:time"
+
+CLIENT_VERSION :: "0.17.9"
+Account :: struct {
+	id,
+	debits_pending,
+	debits_posted,
+	credits_pending,
+	credits_posted,
+	user_data_128: u128,
+	user_data_64:                                                                      u64,
+	user_data_32,
+	reserved,
+	ledger:                                                    u32,
+	code:                                                                              u16,
+	flags: Account_Flags,
+	timestamp:                                                                         u64,
+}
+Transfer :: struct {
+	id,
+	debit_account_id,
+	credit_account_id,
+	amount,
+	pending_id,
+	user_data_128: u128,
+	user_data_64:                                                               u64,
+	user_data_32,
+	timeout,
+	ledger:                                              u32,
+	code:                                                                       u16,
+	flags:                                                                      Transfer_Flags,
+	timestamp:                                                                  u64,
+}
+Account_Flag :: enum {
+	Linked,
+	Debits_Must_Not_Exceed_Credits,
+	Credits_Must_Not_Exceed_Debits,
+	History,
+	Imported,
+	Closed,
+}
+Account_Flags :: bit_set[Account_Flag;u16]
+Transfer_Flag :: enum {
+	Linked,
+	Pending,
+	Post_Pending_Transfer,
+	Void_Pending_Transfer,
+	Balancing_Debit,
+	Balancing_Credit,
+	Closing_Debit,
+	Closing_Credit,
+	Imported,
+}
+Transfer_Flags :: bit_set[Transfer_Flag;u16]
+Create_Account_Result :: struct {
+	timestamp: u64,
+	status:    Create_Account_Status,
+	reserved:  u32,
+}
+Create_Transfer_Result :: struct {
+	timestamp: u64,
+	status:    Create_Transfer_Status,
+	reserved:  u32,
+}
+Operation :: enum u8 {
+	Lookup_Accounts  = 140,
+	Lookup_Transfers = 141,
+	Create_Accounts  = 146,
+	Create_Transfers = 147,
+}
+Packet :: struct {
+	user_data, data: rawptr,
+	data_size:       u32,
+	user_tag:        u16,
+	operation:       Operation,
+	status:          Packet_Status,
+	opaque:          [64]u8,
+}
+Handle :: struct {
+	opaque: [4]u64,
+}
+Completion :: #type proc "c" (
+	user: uintptr,
+	packet: ^Packet,
+	timestamp: u64,
+	result: [^]u8,
+	size: u32,
+)
+Init :: #type proc "c" (
+	client: ^Handle,
+	cluster: [^]u8,
+	addresses: [^]u8,
+	size: u32,
+	user: uintptr,
+	complete: Completion,
+) -> Init_Status
+Submit :: #type proc "c" (
+	client: ^Handle,
+	packet: ^Packet,
+) -> Client_Status
+Deinit :: #type proc "c" (client: ^Handle) -> Client_Status
+Error_Kind :: enum {
+	None,
+	Invalid_Config,
+	Library_Unavailable,
+	ABI_Unavailable,
+	Initialization_Failed,
+	Closed,
+	Submit_Failed,
+	Timed_Out,
+	Packet_Failed,
+	Invalid_Response,
+}
+Error :: struct {
+	kind:   Error_Kind,
+	init:   Init_Status,
+	packet: Packet_Status,
+}
+// Pinned after open: never copy/move this value. Each client serializes requests.
+Client :: struct {
+	cluster_id: u128,
+	handle:     Handle,
+	library:    dynlib.Library,
+	submit:     Submit,
+	deinit:     Deinit,
+	mutex:      sync.Mutex,
+	open:       bool,
+	timeout:    time.Duration,
+}
+Request :: struct {
+	packet:   Packet,
+	output:   []u8,
+	count:    int,
+	overflow: bool,
+	done:     bool,
+}
+#assert(size_of(Account) == 128)
+#assert(size_of(Transfer) == 128)
+#assert(size_of(Packet) == 88)
+#assert(size_of(Handle) == 32)
+#assert(size_of(Create_Account_Result) == 16)
+#assert(size_of(Create_Transfer_Result) == 16)
+#assert(offset_of(Transfer, ledger) == 112)
+
+client_open :: proc(
+	client: ^Client,
+	library_path: string,
+	cluster: u128,
+	addresses: string,
+	timeout: time.Duration = 10 * time.Second,
+) -> Error {
+	if client == nil ||
+	   client.open ||
+	   client.library != nil ||
+	   library_path == "" ||
+	   addresses == "" ||
+	   len(addresses) > 4096 ||
+	   strings.contains_rune(addresses, 0) ||
+	   timeout <= 0 ||
+	   timeout > 60 * time.Second {
+		return {kind = .Invalid_Config}
+	}
+	lib, ok := dynlib.load_library(library_path)
+	if !ok {
+		return {kind = .Library_Unavailable}
+	}
+	init_symbol, io := dynlib.symbol_address(lib, "tb_client_init")
+	submit_symbol, so := dynlib.symbol_address(
+		lib,
+		"tb_client_submit",
+	)
+	deinit_symbol, deinit_ok := dynlib.symbol_address(
+		lib,
+		"tb_client_deinit",
+	)
+	if !io || !so || !deinit_ok {
+		dynlib.unload_library(lib); return {kind = .ABI_Unavailable}
+	}
+	init := cast(Init)init_symbol
+	cluster_bytes: [16]u8
+	for i in 0 ..< 16 {cluster_bytes[i] = cast(u8)(cluster >> cast(uint)(i * 8))}
+	status := init(
+		&client.handle,
+		raw_data(cluster_bytes[:]),
+		raw_data(addresses),
+		cast(u32)len(addresses),
+		0,
+		client_complete,
+	)
+	if status != .Success {
+		dynlib.unload_library(lib)
+		return {kind = .Initialization_Failed, init = status}
+	}
+	client.cluster_id = cluster
+	client.library, client.submit, client.deinit, client.timeout, client.open =
+		lib,
+		cast(Submit)submit_symbol,
+		cast(Deinit)deinit_symbol,
+		timeout,
+		true
+	return {}
+}
+client_close :: proc(client: ^Client) {
+	if client == nil {
+		return
+	}
+	sync.mutex_lock(&client.mutex)
+	defer sync.mutex_unlock(&client.mutex)
+	client_close_locked(client)
+}
+client_close_locked :: proc(client: ^Client) {
+	if client.open {
+		client.deinit(&client.handle); client.open = false
+	}
+	if client.library != nil {
+		dynlib.unload_library(client.library); client.library = nil
+	}
+	client.submit, client.deinit = nil, nil
+}
+client_complete :: proc "c" (
+	user: uintptr,
+	packet: ^Packet,
+	timestamp: u64,
+	result: [^]u8,
+	size: u32,
+) {
+	context = runtime.default_context()
+	request := cast(^Request)packet.user_data
+	request.count = cast(int)size
+	request.overflow =
+		request.count > len(request.output) ||
+		size > 0 && result == nil
+	if !request.overflow && size > 0 {
+		copy(request.output, result[:size])
+	}
+	// The packet and copied result must be visible before the caller continues.
+	sync.atomic_store(&request.done, true)
+}
+bytes :: proc(items: []$T) -> []u8 {
+	return (cast([^]u8)raw_data(items))[:len(items) * size_of(T)]
+}
+request :: proc(
+	client: ^Client,
+	operation: Operation,
+	input, output: []u8,
+) -> (
+	int,
+	Error,
+) {
+	if client == nil ||
+	   len(input) == 0 ||
+	   len(input) > 1 << 20 ||
+	   len(output) > 1 << 20 {
+		return 0, {kind = .Invalid_Config}
+	}
+	sync.mutex_lock(&client.mutex)
+	defer sync.mutex_unlock(&client.mutex)
+	if !client.open {
+		return 0, {kind = .Closed}
+	}
+	r := Request {
+		output = output,
+	}
+	r.packet = {
+		user_data = &r,
+		data      = raw_data(input),
+		data_size = cast(u32)len(input),
+		operation = operation,
+	}
+	if client.submit(&client.handle, &r.packet) != .OK {
+		return 0, {kind = .Submit_Failed}
+	}
+	started := time.tick_now()
+	for !sync.atomic_load(&r.done) {
+		if time.tick_since(started) >= client.timeout {
+			// Deinit joins native callbacks before the request's stack/data expire.
+			// A timeout is uncertain: callers must recover using persisted IDs.
+			client_close_locked(client)
+			return 0, {kind = .Timed_Out}
+		}
+		time.sleep(time.Millisecond)
+	}
+	if r.packet.status != .OK {
+		return 0, {kind = .Packet_Failed, packet = r.packet.status}
+	}
+	if r.overflow {
+		return 0, {kind = .Invalid_Response}
+	}
+	return r.count, {}
+}
+create_accounts :: proc(
+	client: ^Client,
+	accounts: []Account,
+	results: []Create_Account_Result,
+) -> Error {
+	if len(accounts) == 0 || len(results) < len(accounts) {
+		return {kind = .Invalid_Config}
+	}
+	n, e := request(
+		client,
+		.Create_Accounts,
+		bytes(accounts),
+		bytes(results[:len(accounts)]),
+	)
+	if e.kind != .None {
+		return e
+	}
+	if n != len(accounts) * size_of(Create_Account_Result) {
+		return {kind = .Invalid_Response}
+	}
+	return {}
+}
+create_transfers :: proc(
+	client: ^Client,
+	transfers: []Transfer,
+	results: []Create_Transfer_Result,
+) -> Error {
+	if len(transfers) == 0 || len(results) < len(transfers) {
+		return {kind = .Invalid_Config}
+	}
+	n, e := request(
+		client,
+		.Create_Transfers,
+		bytes(transfers),
+		bytes(results[:len(transfers)]),
+	)
+	if e.kind != .None {
+		return e
+	}
+	if n != len(transfers) * size_of(Create_Transfer_Result) {
+		return {kind = .Invalid_Response}
+	}
+	return {}
+}
+lookup_accounts :: proc(
+	client: ^Client,
+	ids: []u128,
+	results: []Account,
+) -> (
+	int,
+	Error,
+) {
+	if len(ids) == 0 || len(results) < len(ids) {
+		return 0, {kind = .Invalid_Config}
+	}
+	n, e := request(
+		client,
+		.Lookup_Accounts,
+		bytes(ids),
+		bytes(results[:len(ids)]),
+	)
+	if e.kind != .None {
+		return 0, e
+	}
+	if n % size_of(Account) != 0 {
+		return 0, {kind = .Invalid_Response}
+	}
+	return n / size_of(Account), {}
+}
+lookup_transfers :: proc(
+	client: ^Client,
+	ids: []u128,
+	results: []Transfer,
+) -> (
+	int,
+	Error,
+) {
+	if len(ids) == 0 || len(results) < len(ids) {
+		return 0, {kind = .Invalid_Config}
+	}
+	n, e := request(
+		client,
+		.Lookup_Transfers,
+		bytes(ids),
+		bytes(results[:len(ids)]),
+	)
+	if e.kind != .None {
+		return 0, e
+	}
+	if n % size_of(Transfer) != 0 {
+		return 0, {kind = .Invalid_Response}
+	}
+	return n / size_of(Transfer), {}
+}
+// Compare immutable input fields; timestamp is assigned by the server.
+transfer_matches :: proc(expected, actual: Transfer) -> bool {
+	a, b := expected, actual; a.timestamp, b.timestamp = 0, 0
+	return a == b
+}
