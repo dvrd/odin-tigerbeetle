@@ -96,13 +96,7 @@ Handle :: struct {
 	opaque: [4]u64,
 }
 
-Completion :: #type proc "c" (
-	user: uintptr,
-	packet: ^Packet,
-	timestamp: u64,
-	result: [^]u8,
-	size: u32,
-)
+Completion :: #type proc "c" (user: uintptr, packet: ^Packet, timestamp: u64, result: [^]u8, size: u32)
 
 Init :: #type proc "c" (
 	client: ^Handle,
@@ -195,7 +189,9 @@ client_open :: proc(
 	}
 	init := cast(Init)init_symbol
 	cluster_bytes: [16]u8
-	for i in 0 ..< 16 {cluster_bytes[i] = cast(u8)(cluster >> cast(uint)(i * 8))}
+	for i in 0 ..< 16 {
+		cluster_bytes[i] = cast(u8)(cluster >> cast(uint)(i * 8))
+	}
 	status := init(
 		&client.handle,
 		raw_data(cluster_bytes[:]),
@@ -221,6 +217,7 @@ client_close :: proc(client: ^Client) {
 	if client == nil {
 		return
 	}
+
 	sync.mutex_lock(&client.mutex)
 	defer sync.mutex_unlock(&client.mutex)
 	client_close_locked(client)
@@ -231,28 +228,26 @@ client_close_locked :: proc(client: ^Client) {
 		client.deinit(&client.handle)
 		client.open = false
 	}
+
 	if client.library != nil {
 		dynlib.unload_library(client.library)
 		client.library = nil
 	}
+
 	client.submit, client.deinit = nil, nil
 }
 
-client_complete :: proc "c" (
-	user: uintptr,
-	packet: ^Packet,
-	timestamp: u64,
-	result: [^]u8,
-	size: u32,
-) {
+client_complete :: proc "c" (user: uintptr, packet: ^Packet, timestamp: u64, result: [^]u8, size: u32) {
 	context = runtime.default_context()
 	// `user` and `timestamp` are unused: the request is found through the packet.
 	request := cast(^Request)packet.user_data
 	request.count = cast(int)size
 	request.overflow = request.count > len(request.output) || size > 0 && result == nil
+
 	if !request.overflow && size > 0 {
 		copy(request.output, result[:size])
 	}
+
 	// The packet and copied result must be visible before the caller continues.
 	sync.atomic_store(&request.done, true)
 }
@@ -261,36 +256,35 @@ bytes :: proc(items: []$T) -> []u8 {
 	return (cast([^]u8)raw_data(items))[:len(items) * size_of(T)]
 }
 
-request :: proc(
-	client: ^Client,
-	operation: Operation,
-	input, output: []u8,
-) -> (
-	int,
-	Error,
-) {
-	if client == nil ||
-	   len(input) == 0 ||
-	   len(input) > 1 << 20 ||
-	   len(output) > 1 << 20 {
+request :: proc(client: ^Client, operation: Operation, input, output: []u8) -> (int, Error) {
+	if client == nil || len(input) == 0 || len(input) > 1 << 20 || len(output) > 1 << 20 {
 		return 0, {kind = .Invalid_Config}
 	}
+
 	sync.mutex_lock(&client.mutex)
 	defer sync.mutex_unlock(&client.mutex)
+
 	if !client.open {
 		return 0, {kind = .Closed}
 	}
-	r := Request{output = output}
+
+	r := Request {
+		output = output,
+	}
+
 	r.packet = {
 		user_data = &r,
 		data      = raw_data(input),
 		data_size = cast(u32)len(input),
 		operation = operation,
 	}
+
 	if client.submit(&client.handle, &r.packet) != .OK {
 		return 0, {kind = .Submit_Failed}
 	}
+
 	started := time.tick_now()
+
 	for !sync.atomic_load(&r.done) {
 		if time.tick_since(started) >= client.timeout {
 			// Deinit joins native callbacks before the request's stack/data expire.
@@ -298,92 +292,90 @@ request :: proc(
 			client_close_locked(client)
 			return 0, {kind = .Timed_Out}
 		}
+
 		time.sleep(time.Millisecond)
 	}
+
 	if r.packet.status != .OK {
 		return 0, {kind = .Packet_Failed, packet = r.packet.status}
 	}
+
 	if r.overflow {
 		return 0, {kind = .Invalid_Response}
 	}
+
 	return r.count, {}
 }
 
-create_accounts :: proc(
-	client: ^Client,
-	accounts: []Account,
-	results: []Create_Account_Result,
-) -> Error {
+create_accounts :: proc(client: ^Client, accounts: []Account, results: []Create_Account_Result) -> Error {
 	if len(accounts) == 0 || len(results) < len(accounts) {
 		return {kind = .Invalid_Config}
 	}
+
 	n, e := request(client, .Create_Accounts, bytes(accounts), bytes(results[:len(accounts)]))
+
 	if e.kind != .None {
 		return e
 	}
+
 	if n != len(accounts) * size_of(Create_Account_Result) {
 		return {kind = .Invalid_Response}
 	}
+
 	return {}
 }
 
-create_transfers :: proc(
-	client: ^Client,
-	transfers: []Transfer,
-	results: []Create_Transfer_Result,
-) -> Error {
+create_transfers :: proc(client: ^Client, transfers: []Transfer, results: []Create_Transfer_Result) -> Error {
 	if len(transfers) == 0 || len(results) < len(transfers) {
 		return {kind = .Invalid_Config}
 	}
+
 	n, e := request(client, .Create_Transfers, bytes(transfers), bytes(results[:len(transfers)]))
+
 	if e.kind != .None {
 		return e
 	}
+
 	if n != len(transfers) * size_of(Create_Transfer_Result) {
 		return {kind = .Invalid_Response}
 	}
+
 	return {}
 }
 
-lookup_accounts :: proc(
-	client: ^Client,
-	ids: []u128,
-	results: []Account,
-) -> (
-	int,
-	Error,
-) {
+lookup_accounts :: proc(client: ^Client, ids: []u128, results: []Account) -> (int, Error) {
 	if len(ids) == 0 || len(results) < len(ids) {
 		return 0, {kind = .Invalid_Config}
 	}
+
 	n, e := request(client, .Lookup_Accounts, bytes(ids), bytes(results[:len(ids)]))
+
 	if e.kind != .None {
 		return 0, e
 	}
+
 	if n % size_of(Account) != 0 {
 		return 0, {kind = .Invalid_Response}
 	}
+
 	return n / size_of(Account), {}
 }
 
-lookup_transfers :: proc(
-	client: ^Client,
-	ids: []u128,
-	results: []Transfer,
-) -> (
-	int,
-	Error,
-) {
+lookup_transfers :: proc(client: ^Client, ids: []u128, results: []Transfer) -> (int, Error) {
 	if len(ids) == 0 || len(results) < len(ids) {
 		return 0, {kind = .Invalid_Config}
 	}
+
 	n, e := request(client, .Lookup_Transfers, bytes(ids), bytes(results[:len(ids)]))
+
 	if e.kind != .None {
 		return 0, e
 	}
+
 	if n % size_of(Transfer) != 0 {
 		return 0, {kind = .Invalid_Response}
 	}
+
 	return n / size_of(Transfer), {}
 }
 
@@ -391,6 +383,7 @@ lookup_transfers :: proc(
 transfer_matches :: proc(expected, actual: Transfer) -> bool {
 	a, b := expected, actual
 	a.timestamp, b.timestamp = 0, 0
+
 	return a == b
 }
 
