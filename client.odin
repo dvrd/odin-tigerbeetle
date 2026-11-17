@@ -186,10 +186,10 @@ client_open :: proc(
 	if !ok {
 		return {kind = .Library_Unavailable}
 	}
-	init_symbol, io := dynlib.symbol_address(lib, "tb_client_init")
-	submit_symbol, so := dynlib.symbol_address(lib, "tb_client_submit")
+	init_symbol, init_ok := dynlib.symbol_address(lib, "tb_client_init")
+	submit_symbol, submit_ok := dynlib.symbol_address(lib, "tb_client_submit")
 	deinit_symbol, deinit_ok := dynlib.symbol_address(lib, "tb_client_deinit")
-	if !io || !so || !deinit_ok {
+	if !init_ok || !submit_ok || !deinit_ok {
 		dynlib.unload_library(lib)
 		return {kind = .ABI_Unavailable}
 	}
@@ -246,6 +246,7 @@ client_complete :: proc "c" (
 	size: u32,
 ) {
 	context = runtime.default_context()
+	// `user` and `timestamp` are unused: the request is found through the packet.
 	request := cast(^Request)packet.user_data
 	request.count = cast(int)size
 	request.overflow = request.count > len(request.output) || size > 0 && result == nil
