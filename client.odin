@@ -6,37 +6,41 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
+// ABI and status definitions from TigerBeetle 0.17.9 tb_client.h.
 CLIENT_VERSION :: "0.17.9"
+
 Account :: struct {
-	id,
-	debits_pending,
-	debits_posted,
-	credits_pending,
-	credits_posted,
-	user_data_128: u128,
-	user_data_64:                                                                      u64,
-	user_data_32,
-	reserved,
-	ledger:                                                    u32,
-	code:                                                                              u16,
-	flags: Account_Flags,
-	timestamp:                                                                         u64,
+	id:              u128,
+	debits_pending:  u128,
+	debits_posted:   u128,
+	credits_pending: u128,
+	credits_posted:  u128,
+	user_data_128:   u128,
+	user_data_64:    u64,
+	user_data_32:    u32,
+	reserved:        u32,
+	ledger:          u32,
+	code:            u16,
+	flags:           Account_Flags,
+	timestamp:       u64,
 }
+
 Transfer :: struct {
-	id,
-	debit_account_id,
-	credit_account_id,
-	amount,
-	pending_id,
-	user_data_128: u128,
-	user_data_64:                                                               u64,
-	user_data_32,
-	timeout,
-	ledger:                                              u32,
-	code:                                                                       u16,
-	flags:                                                                      Transfer_Flags,
-	timestamp:                                                                  u64,
+	id:                u128,
+	debit_account_id:  u128,
+	credit_account_id: u128,
+	amount:            u128,
+	pending_id:        u128,
+	user_data_128:     u128,
+	user_data_64:      u64,
+	user_data_32:      u32,
+	timeout:           u32,
+	ledger:            u32,
+	code:              u16,
+	flags:             Transfer_Flags,
+	timestamp:         u64,
 }
+
 Account_Flag :: enum {
 	Linked,
 	Debits_Must_Not_Exceed_Credits,
@@ -45,6 +49,7 @@ Account_Flag :: enum {
 	Imported,
 	Closed,
 }
+
 Account_Flags :: bit_set[Account_Flag;u16]
 Transfer_Flag :: enum {
 	Linked,
@@ -57,23 +62,27 @@ Transfer_Flag :: enum {
 	Closing_Credit,
 	Imported,
 }
+
 Transfer_Flags :: bit_set[Transfer_Flag;u16]
 Create_Account_Result :: struct {
 	timestamp: u64,
 	status:    Create_Account_Status,
 	reserved:  u32,
 }
+
 Create_Transfer_Result :: struct {
 	timestamp: u64,
 	status:    Create_Transfer_Status,
 	reserved:  u32,
 }
+
 Operation :: enum u8 {
 	Lookup_Accounts  = 140,
 	Lookup_Transfers = 141,
 	Create_Accounts  = 146,
 	Create_Transfers = 147,
 }
+
 Packet :: struct {
 	user_data, data: rawptr,
 	data_size:       u32,
@@ -82,9 +91,11 @@ Packet :: struct {
 	status:          Packet_Status,
 	opaque:          [64]u8,
 }
+
 Handle :: struct {
 	opaque: [4]u64,
 }
+
 Completion :: #type proc "c" (
 	user: uintptr,
 	packet: ^Packet,
@@ -92,6 +103,7 @@ Completion :: #type proc "c" (
 	result: [^]u8,
 	size: u32,
 )
+
 Init :: #type proc "c" (
 	client: ^Handle,
 	cluster: [^]u8,
@@ -100,11 +112,11 @@ Init :: #type proc "c" (
 	user: uintptr,
 	complete: Completion,
 ) -> Init_Status
-Submit :: #type proc "c" (
-	client: ^Handle,
-	packet: ^Packet,
-) -> Client_Status
+
+Submit :: #type proc "c" (client: ^Handle, packet: ^Packet) -> Client_Status
+
 Deinit :: #type proc "c" (client: ^Handle) -> Client_Status
+
 Error_Kind :: enum {
 	None,
 	Invalid_Config,
@@ -117,11 +129,13 @@ Error_Kind :: enum {
 	Packet_Failed,
 	Invalid_Response,
 }
+
 Error :: struct {
 	kind:   Error_Kind,
 	init:   Init_Status,
 	packet: Packet_Status,
 }
+
 // Pinned after open: never copy/move this value. Each client serializes requests.
 Client :: struct {
 	cluster_id: u128,
@@ -133,6 +147,7 @@ Client :: struct {
 	open:       bool,
 	timeout:    time.Duration,
 }
+
 Request :: struct {
 	packet:   Packet,
 	output:   []u8,
@@ -140,6 +155,7 @@ Request :: struct {
 	overflow: bool,
 	done:     bool,
 }
+
 #assert(size_of(Account) == 128)
 #assert(size_of(Transfer) == 128)
 #assert(size_of(Packet) == 88)
@@ -171,16 +187,11 @@ client_open :: proc(
 		return {kind = .Library_Unavailable}
 	}
 	init_symbol, io := dynlib.symbol_address(lib, "tb_client_init")
-	submit_symbol, so := dynlib.symbol_address(
-		lib,
-		"tb_client_submit",
-	)
-	deinit_symbol, deinit_ok := dynlib.symbol_address(
-		lib,
-		"tb_client_deinit",
-	)
+	submit_symbol, so := dynlib.symbol_address(lib, "tb_client_submit")
+	deinit_symbol, deinit_ok := dynlib.symbol_address(lib, "tb_client_deinit")
 	if !io || !so || !deinit_ok {
-		dynlib.unload_library(lib); return {kind = .ABI_Unavailable}
+		dynlib.unload_library(lib)
+		return {kind = .ABI_Unavailable}
 	}
 	init := cast(Init)init_symbol
 	cluster_bytes: [16]u8
@@ -198,14 +209,14 @@ client_open :: proc(
 		return {kind = .Initialization_Failed, init = status}
 	}
 	client.cluster_id = cluster
-	client.library, client.submit, client.deinit, client.timeout, client.open =
-		lib,
-		cast(Submit)submit_symbol,
-		cast(Deinit)deinit_symbol,
-		timeout,
-		true
+	client.library = lib
+	client.submit = cast(Submit)submit_symbol
+	client.deinit = cast(Deinit)deinit_symbol
+	client.timeout = timeout
+	client.open = true
 	return {}
 }
+
 client_close :: proc(client: ^Client) {
 	if client == nil {
 		return
@@ -214,15 +225,19 @@ client_close :: proc(client: ^Client) {
 	defer sync.mutex_unlock(&client.mutex)
 	client_close_locked(client)
 }
+
 client_close_locked :: proc(client: ^Client) {
 	if client.open {
-		client.deinit(&client.handle); client.open = false
+		client.deinit(&client.handle)
+		client.open = false
 	}
 	if client.library != nil {
-		dynlib.unload_library(client.library); client.library = nil
+		dynlib.unload_library(client.library)
+		client.library = nil
 	}
 	client.submit, client.deinit = nil, nil
 }
+
 client_complete :: proc "c" (
 	user: uintptr,
 	packet: ^Packet,
@@ -233,18 +248,18 @@ client_complete :: proc "c" (
 	context = runtime.default_context()
 	request := cast(^Request)packet.user_data
 	request.count = cast(int)size
-	request.overflow =
-		request.count > len(request.output) ||
-		size > 0 && result == nil
+	request.overflow = request.count > len(request.output) || size > 0 && result == nil
 	if !request.overflow && size > 0 {
 		copy(request.output, result[:size])
 	}
 	// The packet and copied result must be visible before the caller continues.
 	sync.atomic_store(&request.done, true)
 }
+
 bytes :: proc(items: []$T) -> []u8 {
 	return (cast([^]u8)raw_data(items))[:len(items) * size_of(T)]
 }
+
 request :: proc(
 	client: ^Client,
 	operation: Operation,
@@ -264,9 +279,7 @@ request :: proc(
 	if !client.open {
 		return 0, {kind = .Closed}
 	}
-	r := Request {
-		output = output,
-	}
+	r := Request{output = output}
 	r.packet = {
 		user_data = &r,
 		data      = raw_data(input),
@@ -294,6 +307,7 @@ request :: proc(
 	}
 	return r.count, {}
 }
+
 create_accounts :: proc(
 	client: ^Client,
 	accounts: []Account,
@@ -302,12 +316,7 @@ create_accounts :: proc(
 	if len(accounts) == 0 || len(results) < len(accounts) {
 		return {kind = .Invalid_Config}
 	}
-	n, e := request(
-		client,
-		.Create_Accounts,
-		bytes(accounts),
-		bytes(results[:len(accounts)]),
-	)
+	n, e := request(client, .Create_Accounts, bytes(accounts), bytes(results[:len(accounts)]))
 	if e.kind != .None {
 		return e
 	}
@@ -316,6 +325,7 @@ create_accounts :: proc(
 	}
 	return {}
 }
+
 create_transfers :: proc(
 	client: ^Client,
 	transfers: []Transfer,
@@ -324,12 +334,7 @@ create_transfers :: proc(
 	if len(transfers) == 0 || len(results) < len(transfers) {
 		return {kind = .Invalid_Config}
 	}
-	n, e := request(
-		client,
-		.Create_Transfers,
-		bytes(transfers),
-		bytes(results[:len(transfers)]),
-	)
+	n, e := request(client, .Create_Transfers, bytes(transfers), bytes(results[:len(transfers)]))
 	if e.kind != .None {
 		return e
 	}
@@ -338,6 +343,7 @@ create_transfers :: proc(
 	}
 	return {}
 }
+
 lookup_accounts :: proc(
 	client: ^Client,
 	ids: []u128,
@@ -349,12 +355,7 @@ lookup_accounts :: proc(
 	if len(ids) == 0 || len(results) < len(ids) {
 		return 0, {kind = .Invalid_Config}
 	}
-	n, e := request(
-		client,
-		.Lookup_Accounts,
-		bytes(ids),
-		bytes(results[:len(ids)]),
-	)
+	n, e := request(client, .Lookup_Accounts, bytes(ids), bytes(results[:len(ids)]))
 	if e.kind != .None {
 		return 0, e
 	}
@@ -363,6 +364,7 @@ lookup_accounts :: proc(
 	}
 	return n / size_of(Account), {}
 }
+
 lookup_transfers :: proc(
 	client: ^Client,
 	ids: []u128,
@@ -374,12 +376,7 @@ lookup_transfers :: proc(
 	if len(ids) == 0 || len(results) < len(ids) {
 		return 0, {kind = .Invalid_Config}
 	}
-	n, e := request(
-		client,
-		.Lookup_Transfers,
-		bytes(ids),
-		bytes(results[:len(ids)]),
-	)
+	n, e := request(client, .Lookup_Transfers, bytes(ids), bytes(results[:len(ids)]))
 	if e.kind != .None {
 		return 0, e
 	}
@@ -388,9 +385,11 @@ lookup_transfers :: proc(
 	}
 	return n / size_of(Transfer), {}
 }
+
 // Compare immutable input fields; timestamp is assigned by the server.
 transfer_matches :: proc(expected, actual: Transfer) -> bool {
-	a, b := expected, actual; a.timestamp, b.timestamp = 0, 0
+	a, b := expected, actual
+	a.timestamp, b.timestamp = 0, 0
 	return a == b
 }
 
@@ -423,6 +422,7 @@ Create_Account_Status :: enum u32 {
 	Code_Must_Not_Be_Zero                     = 14,
 	Imported_Event_Timestamp_Must_Not_Regress = 26,
 }
+
 Create_Transfer_Status :: enum u32 {
 	Created                                               = 0xFFFFFFFF,
 	Linked_Event_Failed                                   = 1,
@@ -493,6 +493,7 @@ Create_Transfer_Status :: enum u32 {
 	Exceeds_Credits                                       = 54,
 	Exceeds_Debits                                        = 55,
 }
+
 Packet_Status :: enum u8 {
 	OK                      = 0,
 	Too_Much_Data           = 1,
@@ -503,6 +504,7 @@ Packet_Status :: enum u8 {
 	Invalid_Operation       = 6,
 	Invalid_Data_Size       = 7,
 }
+
 Init_Status :: enum i32 {
 	Success                = 0,
 	Unexpected             = 1,
@@ -512,6 +514,7 @@ Init_Status :: enum i32 {
 	System_Resources       = 5,
 	Network_Subsystem      = 6,
 }
+
 Client_Status :: enum i32 {
 	OK      = 0,
 	Invalid = 1,
