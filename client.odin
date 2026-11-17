@@ -147,7 +147,8 @@ Request :: struct {
 	output:   []u8,
 	count:    int,
 	overflow: bool,
-	done:     bool,
+	// Posted by client_complete once packet and output are final.
+	done:     sync.Sema,
 }
 
 #assert(size_of(Account) == 128)
@@ -248,8 +249,8 @@ client_complete :: proc "c" (user: uintptr, packet: ^Packet, timestamp: u64, res
 		copy(request.output, result[:size])
 	}
 
-	// The packet and copied result must be visible before the caller continues.
-	sync.atomic_store(&request.done, true)
+	// The post publishes the packet and copied result to the waiting caller.
+	sync.sema_post(&request.done)
 }
 
 bytes :: proc(items: []$T) -> []u8 {
@@ -283,17 +284,12 @@ request :: proc(client: ^Client, operation: Operation, input, output: []u8) -> (
 		return 0, {kind = .Submit_Failed}
 	}
 
-	started := time.tick_now()
+	if !sync.sema_wait_with_timeout(&r.done, client.timeout) {
+		// Deinit joins native callbacks before the request's stack/data expire.
+		// A timeout is uncertain: callers must recover using persisted IDs.
+		client_close_locked(client)
 
-	for !sync.atomic_load(&r.done) {
-		if time.tick_since(started) >= client.timeout {
-			// Deinit joins native callbacks before the request's stack/data expire.
-			// A timeout is uncertain: callers must recover using persisted IDs.
-			client_close_locked(client)
-			return 0, {kind = .Timed_Out}
-		}
-
-		time.sleep(time.Millisecond)
+		return 0, {kind = .Timed_Out}
 	}
 
 	if r.packet.status != .OK {
@@ -307,76 +303,52 @@ request :: proc(client: ^Client, operation: Operation, input, output: []u8) -> (
 	return r.count, {}
 }
 
-create_accounts :: proc(client: ^Client, accounts: []Account, results: []Create_Account_Result) -> Error {
-	if len(accounts) == 0 || len(results) < len(accounts) {
-		return {kind = .Invalid_Config}
+// Shared body of the four batch procs: sends input, fills results (at most
+// len(input) elements are writable) and returns how many whole R the reply holds.
+submit_batch :: proc(client: ^Client, operation: Operation, input: []$I, results: []$R) -> (int, Error) {
+	if len(input) == 0 || len(results) < len(input) {
+		return 0, {kind = .Invalid_Config}
 	}
 
-	n, e := request(client, .Create_Accounts, bytes(accounts), bytes(results[:len(accounts)]))
+	n, e := request(client, operation, bytes(input), bytes(results[:len(input)]))
 
 	if e.kind != .None {
-		return e
+		return 0, e
 	}
 
-	if n != len(accounts) * size_of(Create_Account_Result) {
+	if n % size_of(R) != 0 {
+		return 0, {kind = .Invalid_Response}
+	}
+
+	return n / size_of(R), {}
+}
+
+create_accounts :: proc(client: ^Client, accounts: []Account, results: []Create_Account_Result) -> Error {
+	count, e := submit_batch(client, .Create_Accounts, accounts, results)
+
+	if e.kind == .None && count != len(accounts) {
 		return {kind = .Invalid_Response}
 	}
 
-	return {}
+	return e
 }
 
 create_transfers :: proc(client: ^Client, transfers: []Transfer, results: []Create_Transfer_Result) -> Error {
-	if len(transfers) == 0 || len(results) < len(transfers) {
-		return {kind = .Invalid_Config}
-	}
+	count, e := submit_batch(client, .Create_Transfers, transfers, results)
 
-	n, e := request(client, .Create_Transfers, bytes(transfers), bytes(results[:len(transfers)]))
-
-	if e.kind != .None {
-		return e
-	}
-
-	if n != len(transfers) * size_of(Create_Transfer_Result) {
+	if e.kind == .None && count != len(transfers) {
 		return {kind = .Invalid_Response}
 	}
 
-	return {}
+	return e
 }
 
 lookup_accounts :: proc(client: ^Client, ids: []u128, results: []Account) -> (int, Error) {
-	if len(ids) == 0 || len(results) < len(ids) {
-		return 0, {kind = .Invalid_Config}
-	}
-
-	n, e := request(client, .Lookup_Accounts, bytes(ids), bytes(results[:len(ids)]))
-
-	if e.kind != .None {
-		return 0, e
-	}
-
-	if n % size_of(Account) != 0 {
-		return 0, {kind = .Invalid_Response}
-	}
-
-	return n / size_of(Account), {}
+	return submit_batch(client, .Lookup_Accounts, ids, results)
 }
 
 lookup_transfers :: proc(client: ^Client, ids: []u128, results: []Transfer) -> (int, Error) {
-	if len(ids) == 0 || len(results) < len(ids) {
-		return 0, {kind = .Invalid_Config}
-	}
-
-	n, e := request(client, .Lookup_Transfers, bytes(ids), bytes(results[:len(ids)]))
-
-	if e.kind != .None {
-		return 0, e
-	}
-
-	if n % size_of(Transfer) != 0 {
-		return 0, {kind = .Invalid_Response}
-	}
-
-	return n / size_of(Transfer), {}
+	return submit_batch(client, .Lookup_Transfers, ids, results)
 }
 
 // Compare immutable input fields; timestamp is assigned by the server.
