@@ -1,6 +1,6 @@
 package tests
 
-import tb ".."
+import tb "shared:tigerbeetle"
 import "base:runtime"
 import "core:sync"
 import "core:thread"
